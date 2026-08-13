@@ -1,5 +1,7 @@
 import cv2
+import numpy as np
 import rclpy
+import traceback
 from rclpy.node import Node
 from rclpy.qos import QoSProfile
 from rclpy.qos import QoSHistoryPolicy
@@ -53,6 +55,10 @@ TARGET_YS_NEAR_TO_FAR = [105, 55, 5]
 
 # 목표점 사이의 y 간격(px). 위 목록이 등간격이므로 선형 외삽에 그대로 쓴다.
 TARGET_Y_STEP = 50
+
+# 세 지점 중 두 지점 이상에서 실제 차선 픽셀이 있어야 유효 경로로 인정한다.
+MIN_VALID_LANE_ROWS = 2
+MIN_ROW_LANE_PIXELS = 5
 #----------------------------------------------
 
 
@@ -79,12 +85,48 @@ class Yolov8InfoExtractor(Node):
 
         # ROI 이미지 퍼블리셔 추가
         self.roi_image_publisher = self.create_publisher(Image, ROI_IMAGE_TOPIC_NAME, self.qos_profile)
+        self.lane_valid = None
+
+    def publish_invalid_lane(self, reason):
+        """빈 LaneInfo로 차선 실패를 명시해 하위 제어기가 즉시 정지하게 한다."""
+        lane = LaneInfo()
+        lane.slope = 0.0
+        lane.target_points = []
+        self.publisher.publish(lane)
+        if self.lane_valid is not False:
+            self.get_logger().warn(f"Lane path invalid: {reason}")
+        self.lane_valid = False
 
     def yolov8_detections_callback(self, detection_msg: DetectionArray):
-        if len(detection_msg.detections) == 0:
+        try:
+            self.process_detections(detection_msg)
+        except Exception:
+            self.get_logger().error(
+                "Lane extraction exception; publishing invalid path:\n"
+                + traceback.format_exc()
+            )
+            self.publish_invalid_lane("callback exception")
+
+    def process_detections(self, detection_msg: DetectionArray):
+        lane2_detections = [
+            detection
+            for detection in detection_msg.detections
+            if detection.class_name == "lane2"
+            and detection.mask.height > 0
+            and detection.mask.width > 0
+            and len(detection.mask.data) >= 3
+        ]
+        if not lane2_detections:
+            self.publish_invalid_lane("no lane2 mask")
             return
 
-        lane2_edge_image = CPFL.draw_edges(detection_msg, cls_name='lane2', color=255)
+        # 첫 검출 객체가 차선이 아닐 때 빈 크기의 mask로 초기화되는 원본 함수의
+        # 취약점을 피하기 위해 lane2 검출만 담은 메시지를 넘긴다.
+        lane_detection_msg = DetectionArray()
+        lane_detection_msg.header = detection_msg.header
+        lane_detection_msg.detections = lane2_detections
+
+        lane2_edge_image = CPFL.draw_edges(lane_detection_msg, cls_name='lane2', color=255)
 
         (h, w) = (lane2_edge_image.shape[0], lane2_edge_image.shape[1]) #(480, 640)
         dst_mat = [[round(w * 0.3), round(h * 0.0)], [round(w * 0.7), round(h * 0.0)], [round(w * 0.7), h], [round(w * 0.3), h]]
@@ -111,6 +153,25 @@ class Yolov8InfoExtractor(Node):
             self.get_logger().error(f"Failed to convert and publish ROI image: {e}")
 
         grad = CPFL.dominant_gradient(roi_image, theta_limit=70)
+        if isinstance(grad, tuple) or not np.isfinite(float(grad)):
+            raise ValueError(f"invalid lane gradient: {grad}")
+        grad = float(grad)
+
+        valid_rows = 0
+        for target_point_y in TARGET_YS_NEAR_TO_FAR:
+            upper = target_point_y - 5
+            lower = target_point_y + 5
+            lane_pixel_count = int(
+                np.count_nonzero(roi_image[upper:lower, :])
+            )
+            if lane_pixel_count >= MIN_ROW_LANE_PIXELS:
+                valid_rows += 1
+
+        if valid_rows < MIN_VALID_LANE_ROWS:
+            self.publish_invalid_lane(
+                f"insufficient lane rows ({valid_rows}/3)"
+            )
+            return
 
         target_points = []
         # [수정 2026-08-13 2차] 가까운 행부터 풀고, 직전 결과를 단일선 방향 판정 기준으로 넘긴다.
@@ -145,6 +206,11 @@ class Yolov8InfoExtractor(Node):
         lane.target_points = target_points
 
         self.publisher.publish(lane)
+        if self.lane_valid is not True:
+            self.get_logger().info(
+                f"Lane path recovered ({valid_rows}/3 valid rows)"
+            )
+        self.lane_valid = True
 
 
 def main(args=None):
@@ -157,7 +223,8 @@ def main(args=None):
     finally:
         node.destroy_node()
         cv2.destroyAllWindows()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 if __name__ == '__main__':
     main()

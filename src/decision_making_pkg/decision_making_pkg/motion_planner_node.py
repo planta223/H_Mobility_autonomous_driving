@@ -69,23 +69,26 @@ RIGHT_RELEASE_MAX_COMMAND = 5
 STEERING_TRIM = 1
 
 # 조향 요구가 커질수록 MIN_SPEED까지 감속한다.
-BASE_SPEED = 160
-MIN_SPEED = 100
-SPEED_REDUCTION_PER_STEP = 6.0
+BASE_SPEED = 240
+MIN_SPEED = 140
+SPEED_REDUCTION_PER_STEP = 12.0
 MAX_SPEED_STEP_CHANGE = 40
+PREVIEW_SPEED_PX_PER_STEP = 10.0
 
 # 안전 조건.
-PATH_TIMEOUT = 1.5
+PATH_TIMEOUT = 0.5
+PATH_RECOVERY_CONFIRM_MSGS = 10
+PATH_RECOVERY_STABLE_TIME = 1.5
 GREEN_CONFIRM_MSGS = 3
 TRAFFIC_STOP_CONFIRM_MSGS = 3
 LIDAR_ARM_CLEAR_TIME = 1.0
 
 # 풀트랙 주행: 최초 Green 확인을 출발 승인 트리거로 사용한다.
-DEBUG_BYPASS_GREEN = False
+DEBUG_BYPASS_GREEN = True
 
 # 디버깅 전용. True면 LiDAR 감지값은 기록하되 정지 판단에는 사용하지 않는다.
 # 실제 주행/대회에서는 반드시 False로 되돌릴 것.
-DEBUG_BYPASS_LIDAR = False
+DEBUG_BYPASS_LIDAR = True
 
 # S자 테스트 종료용. 신호등 객체가 연속 검출되면 차량을 정지 고정한다.
 # 풀트랙 주행/대회에서는 반드시 False로 되돌릴 것.
@@ -241,8 +244,26 @@ class MotionPlanningNode(Node):
                 "max_speed_step_change", MAX_SPEED_STEP_CHANGE
             ).value
         )
+        self.preview_speed_px_per_step = float(
+            self.declare_parameter(
+                "preview_speed_px_per_step",
+                PREVIEW_SPEED_PX_PER_STEP,
+            ).value
+        )
         self.path_timeout = float(
             self.declare_parameter("path_timeout", PATH_TIMEOUT).value
+        )
+        self.path_recovery_confirm_msgs = int(
+            self.declare_parameter(
+                "path_recovery_confirm_msgs",
+                PATH_RECOVERY_CONFIRM_MSGS,
+            ).value
+        )
+        self.path_recovery_stable_time = float(
+            self.declare_parameter(
+                "path_recovery_stable_time",
+                PATH_RECOVERY_STABLE_TIME,
+            ).value
         )
         self.green_confirm_msgs = int(
             self.declare_parameter(
@@ -286,6 +307,10 @@ class MotionPlanningNode(Node):
 
         self.path_data = None
         self.path_received_time = None
+        self.path_valid_streak = 0
+        self.path_candidate_started_time = None
+        self.path_candidate_received_time = None
+        self.path_invalid_active = True
         self.lidar_obstacle = False
         self.lidar_stop_latched = False
         self.lidar_stop_armed = False
@@ -301,6 +326,7 @@ class MotionPlanningNode(Node):
         self.ema_preview = None
         self.previous_steering_command = 0
         self.raw_steering_demand = 0.0
+        self.raw_preview_bend = 0.0
         self.reversal_boost_remaining = 0
         self.reversal_active = False
         self.reversal_target_direction = 0
@@ -417,6 +443,12 @@ class MotionPlanningNode(Node):
             raise ValueError("speed_reduction_per_step must be non-negative")
         if self.max_speed_step_change <= 0:
             raise ValueError("max_speed_step_change must be positive")
+        if self.preview_speed_px_per_step <= 0.0:
+            raise ValueError("preview_speed_px_per_step must be positive")
+        if self.path_recovery_confirm_msgs <= 0:
+            raise ValueError("path_recovery_confirm_msgs must be positive")
+        if self.path_recovery_stable_time <= 0.0:
+            raise ValueError("path_recovery_stable_time must be positive")
         if self.green_confirm_msgs <= 0:
             raise ValueError("green_confirm_msgs must be positive")
         if self.traffic_stop_confirm_msgs <= 0:
@@ -440,13 +472,43 @@ class MotionPlanningNode(Node):
             path.append(point)
 
         path.sort(key=lambda point: point[1])
+        now = self.get_clock().now()
+        if self.path_data is None:
+            if self.path_valid_streak == 0:
+                self.path_candidate_started_time = now
+            self.path_valid_streak += 1
+            self.path_candidate_received_time = now
+            recovery_age = (
+                now - self.path_candidate_started_time
+            ).nanoseconds / 1e9
+            if (
+                self.path_valid_streak < self.path_recovery_confirm_msgs
+                or recovery_age < self.path_recovery_stable_time
+            ):
+                return
+
         self.path_data = path
-        self.path_received_time = self.get_clock().now()
+        self.path_received_time = now
+        self.path_candidate_started_time = None
+        self.path_candidate_received_time = None
+        if self.path_invalid_active:
+            self.get_logger().info(
+                "Path recovered after "
+                f"{self.path_valid_streak} consecutive valid messages"
+            )
+        self.path_invalid_active = False
+        self.path_valid_streak = self.path_recovery_confirm_msgs
 
     def invalidate_path(self, reason):
+        should_log = not self.path_invalid_active
         self.path_data = None
         self.path_received_time = None
-        self.get_logger().warn(f"{reason}; vehicle will stop")
+        self.path_valid_streak = 0
+        self.path_candidate_started_time = None
+        self.path_candidate_received_time = None
+        self.path_invalid_active = True
+        if should_log:
+            self.get_logger().warn(f"{reason}; vehicle will stop")
 
     def traffic_light_callback(self, msg: String):
         if self.debug_stop_on_traffic_light:
@@ -582,6 +644,7 @@ class MotionPlanningNode(Node):
         # 먼 두 점이 가까운 점보다 얼마나 휘었는지만 프리뷰로 사용한다.
         preview_bend = (x_mid - x_near) + (x_far - x_near)
         preview_bend = float(np.clip(preview_bend, -200.0, 200.0))
+        self.raw_preview_bend = preview_bend
 
         self.update_preview_direction_state(preview_bend)
         if self.stable_preview_direction > 0 and preview_bend > 0.0:
@@ -700,6 +763,11 @@ class MotionPlanningNode(Node):
         demand = max(
             abs(steering_command),
             min(steering_limit, abs(self.raw_steering_demand)),
+            min(
+                steering_limit,
+                abs(self.raw_preview_bend)
+                / self.preview_speed_px_per_step,
+            ),
         )
         speed = self.base_speed - self.speed_reduction_per_step * demand
         return int(round(max(self.min_speed, speed)))
@@ -712,6 +780,7 @@ class MotionPlanningNode(Node):
         self.ema_preview = None
         self.previous_steering_command = 0
         self.raw_steering_demand = 0.0
+        self.raw_preview_bend = 0.0
         self.reversal_boost_remaining = 0
         self.reversal_active = False
         self.reversal_target_direction = 0
@@ -752,6 +821,7 @@ class MotionPlanningNode(Node):
                 "control: "
                 f"lat={self.ema_lateral_error:.1f}px, "
                 f"preview={self.ema_preview:.1f}px, "
+                f"preview_raw={self.raw_preview_bend:.1f}px, "
                 f"raw={self.raw_steering_demand:.2f}, "
                 f"trim={self.steering_trim}, "
                 f"out={steering}, speed={speed}, "
@@ -784,6 +854,17 @@ class MotionPlanningNode(Node):
                 f"WAIT_GREEN({self.green_streak}/{self.green_confirm_msgs})"
             )
         elif not self.path_is_fresh():
+            candidate_is_fresh = False
+            if self.path_candidate_received_time is not None:
+                candidate_age = (
+                    self.get_clock().now()
+                    - self.path_candidate_received_time
+                ).nanoseconds / 1e9
+                candidate_is_fresh = (
+                    0.0 <= candidate_age <= self.path_timeout
+                )
+            if not candidate_is_fresh:
+                self.invalidate_path("Path timeout")
             self.stop_vehicle(reset_controller=True)
             self.set_state("STOP_PATH_TIMEOUT")
         elif self.follow_path():

@@ -16,6 +16,8 @@ import serial
 WORKSPACE = "/home/user/ros2_ws"
 ARDUINO_PORT = "/dev/ttyACM0"
 STOP_COMMAND = b"s0l0r0\n"
+# 기본 도메인(0)의 외부/잔여 ROS 노드가 제어 토픽에 섞이지 않도록 격리한다.
+ROS_DOMAIN_ID = "42"
 
 
 def send_emergency_stop(retries=5):
@@ -60,6 +62,7 @@ def main():
         return 2
 
     launch_command = (
+        f"export ROS_DOMAIN_ID={ROS_DOMAIN_ID} && "
         "source /opt/ros/humble/setup.bash && "
         f"source {WORKSPACE}/install/setup.bash && "
         "exec ros2 launch launch_pkg main.launch.py"

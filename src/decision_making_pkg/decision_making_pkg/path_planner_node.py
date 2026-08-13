@@ -39,13 +39,26 @@ class PathPlannerNode(Node):
         self.publisher = self.create_publisher(PathPlanningResult, self.pub_topic, self.qos_profile)
 
     def lane_callback(self, msg: LaneInfo):
-        
-        # 타겟 지점 받아오기
+        # 빈 LaneInfo는 차선 인식 실패 신호다. 빈 경로를 즉시 전달해
+        # motion_planner가 과거 경로나 가짜 직진 경로를 계속 쓰지 않게 한다.
+        if len(msg.target_points) < 3:
+            self.target_points = []
+            self.publish_invalid_path()
+            return
+
         self.target_points = msg.target_points
-        
-        # 타겟 지점이 3개 이상 모이면 경로 계획 시작
-        if len(self.target_points) >= 3:
+        try:
             self.plan_path()
+        except Exception as error:
+            self.get_logger().error(f"Path planning failed: {error}")
+            self.target_points = []
+            self.publish_invalid_path()
+
+    def publish_invalid_path(self):
+        path_msg = PathPlanningResult()
+        path_msg.x_points = []
+        path_msg.y_points = []
+        self.publisher.publish(path_msg)
 
     def plan_path(self):
         # self.target_points가 TargetPoint 객체들의 리스트라고 가정
@@ -99,7 +112,8 @@ def main(args=None):
         print("\n\nshutdown\n\n")
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 if __name__ == '__main__':
     main()
