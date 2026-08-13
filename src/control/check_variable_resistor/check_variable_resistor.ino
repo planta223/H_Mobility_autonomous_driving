@@ -19,3 +19,6 @@ void loop() {
   delay(100);
 
 }
+
+// right max 466
+// left max 628

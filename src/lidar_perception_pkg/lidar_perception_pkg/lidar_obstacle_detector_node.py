@@ -1,91 +1,147 @@
+import math
+from collections import deque
+
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import (
+    QoSDurabilityPolicy,
+    QoSHistoryPolicy,
+    QoSProfile,
+    QoSReliabilityPolicy,
+)
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import Bool
 
-from rclpy.qos import QoSProfile
-from rclpy.qos import QoSHistoryPolicy
-from rclpy.qos import QoSDurabilityPolicy
-from rclpy.qos import QoSReliabilityPolicy
 
-from .lib import lidar_perception_func_lib as LPFL
+SUB_TOPIC_NAME = "lidar_processed"
+PUB_TOPIC_NAME = "lidar_obstacle_info"
 
-#---------------Variable Setting---------------
-# Subscribe할 토픽 이름
-SUB_TOPIC_NAME = 'lidar_processed'  # 구독할 토픽 이름
+# 차량 전방 장애물 검사 영역.
+# 정지 상태 실측 결과: 왼쪽 1차선 모형 차량은 약 210~227도에 나타난다.
+START_ANGLE_DEG = 205
+END_ANGLE_DEG = 235
+RANGE_MIN_M = 0.2
+# 1.3 m 설정의 실차 정지가 목표보다 일러 약 20 cm 더 진행하도록 조정한다.
+RANGE_MAX_M = 1.1
 
-# Publish할 토픽 이름
-PUB_TOPIC_NAME = 'lidar_obstacle_info'  # 물체 감지 여부를 퍼블리시할 토픽 이름
-#----------------------------------------------
+# RPLidar의 한 회전이 여러 조각으로 전달되므로, 검사 영역에 실제 측정점이
+# 없는 프레임은 clear 판정에 사용하지 않는다.
+MIN_VALID_POINTS = 3
+MIN_OBSTACLE_POINTS = 2
+DETECTION_WINDOW_SCANS = 5
+DETECTION_REQUIRED_SCANS = 2
+CLEAR_CONFIRM_SCANS = 8
+LOG_PERIOD_SEC = 1.0
 
 
 class ObjectDetection(Node):
-    def __init__(self):
-        super().__init__('lidar_obstacle_detector_node')
+    """Obstacle detector with coverage-aware asymmetric debounce."""
 
-        self.qos_profile = QoSProfile(
+    def __init__(self):
+        super().__init__("lidar_obstacle_detector_node")
+
+        qos_profile = QoSProfile(
             reliability=QoSReliabilityPolicy.RELIABLE,
             history=QoSHistoryPolicy.KEEP_LAST,
             durability=QoSDurabilityPolicy.VOLATILE,
-            depth=1
+            depth=1,
+        )
+        self.subscriber = self.create_subscription(
+            LaserScan,
+            SUB_TOPIC_NAME,
+            self.lidar_callback,
+            qos_profile,
+        )
+        self.publisher = self.create_publisher(
+            Bool,
+            PUB_TOPIC_NAME,
+            qos_profile,
         )
 
-        self.subscriber = self.create_subscription(LaserScan, SUB_TOPIC_NAME, self.lidar_callback, self.qos_profile)
-        self.publisher = self.create_publisher(Bool, PUB_TOPIC_NAME, self.qos_profile) 
+        self.obstacle_detected = False
+        self.detection_history = deque(maxlen=DETECTION_WINDOW_SCANS)
+        self.clear_streak = 0
+        self.last_log_ns = 0
 
-        self.detection_checker = LPFL.StabilityDetector(consec_count=5) # 연속적으로 몇 번 감지 여부를 확인할지 설정
+    @staticmethod
+    def angle_to_index(angle_deg, reading_count):
+        return int(round(angle_deg * reading_count / 360.0)) % reading_count
 
+    def sector_values(self, ranges):
+        reading_count = len(ranges)
+        if reading_count == 0:
+            return []
 
+        start = self.angle_to_index(START_ANGLE_DEG, reading_count)
+        end = self.angle_to_index(END_ANGLE_DEG, reading_count)
+        if start <= end:
+            indices = range(start, end + 1)
+        else:
+            indices = list(range(start, reading_count)) + list(
+                range(0, end + 1)
+            )
+        return [float(ranges[index]) for index in indices]
 
+    def update_state(self, valid_count, obstacle_count):
+        # 검사 영역이 이번 scan 조각에 포함되지 않았다. 상태를 바꾸지 않는다.
+        if valid_count < MIN_VALID_POINTS:
+            return False
+
+        detected_now = obstacle_count >= MIN_OBSTACLE_POINTS
+        self.detection_history.append(detected_now)
+        if sum(self.detection_history) >= DETECTION_REQUIRED_SCANS:
+            self.clear_streak = 0
+            self.obstacle_detected = True
+        else:
+            self.clear_streak += 1
+            if self.clear_streak >= CLEAR_CONFIRM_SCANS:
+                self.obstacle_detected = False
+        return True
 
     def lidar_callback(self, msg):
-         
-        start_angle = 0  # 원하는 각도 범위의 시작 값
-        end_angle = 30  # 원하는 각도 범위의 끝 값
-        
-        range_min = 0.5  # 원하는 거리 범위의 최소값 [m]
-        range_max = 2.0  # 원하는 거리 범위의 최대값 [m]
+        sector = self.sector_values(msg.ranges)
+        valid = [value for value in sector if math.isfinite(value)]
+        obstacle_count = sum(
+            RANGE_MIN_M <= value <= RANGE_MAX_M for value in valid
+        )
 
-        ranges = msg.ranges
-
-
-        detected = LPFL.detect_object(ranges=ranges, start_angle=start_angle, end_angle=end_angle, range_min=range_min, range_max=range_max)
-        
-        # ranges는 라이다 센서값 입력                                                        
-
-        # 각도 범위 지정
-        # 예시 1) 
-        # start_angle을 355도로, end_angle을 4도로 설정하면, 
-        # 355도에서 4도까지의 모든 각도(355, 356, 357, 358, 359, 0, 1, 2, 3, 4도)가 포함.
-        # 
-        # 예시 2)
-        # start_angle을 0도로, end_angle을 30도로 설정하면, 
-        # 0도에서 30도까지의 모든 각도(0, 1, 2, ..., 30도)가 포함.
-        # 
-        # 예시 3)
-        # start_angle을 180도로, end_angle을 190도로 설정하면, 
-        # 180도에서 190도까지의 모든 각도(180, 181, 182, ..., 190도)가 포함. 
-
-        # 거리범위 지정 
-        # range_min보다 크거나 같고, range_max보다 작거나 같은 거리값을 포함.
-
-        # 각도범위 및 거리범위를 둘 다 만족하는 범위에 라이다 센서값이 존재하면 True, 아니면 False 리턴. 
-
-
-        detection_result = self.detection_checker.check_consecutive_detections(detected)
+        previous_state = self.obstacle_detected
+        used_scan = self.update_state(len(valid), obstacle_count)
 
         detection_msg = Bool()
-        detection_msg.data = detection_result
+        detection_msg.data = self.obstacle_detected
         self.publisher.publish(detection_msg)
 
-        self.get_logger().info(f'Lidar Obstacle detected: {detection_result}')
+        now_ns = self.get_clock().now().nanoseconds
+        state_changed = previous_state != self.obstacle_detected
+        periodic_log = now_ns - self.last_log_ns >= int(
+            LOG_PERIOD_SEC * 1e9
+        )
+        if state_changed or periodic_log:
+            self.last_log_ns = now_ns
+            self.get_logger().info(
+                "obstacle=%s valid=%d near=%d scan=%s"
+                % (
+                    self.obstacle_detected,
+                    len(valid),
+                    obstacle_count,
+                    "used" if used_scan else "held",
+                )
+            )
+
 
 def main(args=None):
     rclpy.init(args=args)
-    object_detection_node = ObjectDetection()
-    rclpy.spin(object_detection_node)
-    object_detection_node.destroy_node()
-    rclpy.shutdown()
+    node = ObjectDetection()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()

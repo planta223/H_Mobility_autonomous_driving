@@ -53,12 +53,14 @@ class Yolov8Node(LifecycleNode):
         
         #---------------Variable Setting---------------
         # 딥러닝 모델 pt 파일명 작성
-        self.declare_parameter("model", "yolov8m.pt")
-        # self.declare_parameter("model", "best.pt")
-        
-        # 추론 하드웨어 선택 (cpu / gpu) 
-        self.declare_parameter("device", "cpu")
-        # self.declare_parameter("device", "cuda:0")
+        # (상대경로로 두면 실행 위치에 따라 파일을 못 찾고 ultralytics가
+        #  같은 이름의 공식 모델을 새로 내려받으려 하므로 절대경로 사용)
+        self.declare_parameter("model", "/home/user/ros2_ws/best_200.pt")
+        # self.declare_parameter("model", "yolov8m.pt")
+
+        # 추론 하드웨어 선택 (cpu / gpu)
+        self.declare_parameter("device", "cuda:0")
+        # self.declare_parameter("device", "cpu")
         #----------------------------------------------
         
         self.declare_parameter("threshold", 0.5)
