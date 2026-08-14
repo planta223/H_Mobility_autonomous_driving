@@ -1,84 +1,39 @@
-# 2026 H-모빌리티 클래스 자율주행 심화과정
+# H-Mobility ROS 2 Autonomous Driving
 
-<img src="docs/GitHub_banner.png" alt="자율주행 심화과정 입과를 환영합니다 — H-모빌리티 클래스 X 현대자동차" width="100%">
+비전과 LiDAR를 이용해 H-Mobility 실습 트랙을 주행하는 ROS 2 프로젝트입니다. 이 저장소의 `full-track-demo` 브랜치는 2026 심화과정 코드에서 출발해 차선 추종, S자 조향, 신호등 및 장애물 정지 정책을 실차 주행에 맞게 조정한 최종 시연 상태를 보존합니다.
 
-성균관대학교 자동화연구실의 H-모빌리티 클래스 자율주행 심화과정 실습 코드입니다.
+카메라 노드는 차선과 신호등을 인식하고, RPLidar 노드는 전방 장애물을 감지합니다. Motion Planner가 이 정보를 종합해 속도와 조향 명령을 만들며, Serial 노드가 Arduino로 전달합니다. 차량은 Red 신호가 확인되거나 LiDAR가 현재 장애물을 감지할 때 정지하고, 경로가 일정 시간 유실돼도 안전 정지합니다.
 
----
+## 실행 환경
 
-## 시작하기
+- Ubuntu 22.04 / ROS 2 Humble
+- Logitech 카메라: `/dev/video2`
+- RPLidar: `/dev/ttyUSB0`
+- Arduino: `/dev/ttyACM0`
+- YOLO 모델: `/home/user/ros2_ws/best_200.pt`
 
-### 1. 개발 환경 설정 — 사전 온라인 강의 수강 (1 ~ 9번)
+`best_200.pt`는 실행에 필요하지만 저장소에는 포함하지 않았습니다. 모델을 위 경로에 별도로 배치하고 카메라·LiDAR·Arduino 장치 번호와 권한을 확인하세요.
 
-eX-campus의 사전 온라인 강의를 **1번부터 9번까지** 순서대로 수강하며 개발 환경 설정을 모두 마칩니다.
-
-| 강의 | 내용 |
-|:---:|---|
-| 0 | H-모빌리티 클래스 자율주행 심화과정 OT |
-| 1 | Ubuntu 22.04 설치 |
-| 2 | 시스템 업데이트 실행 |
-| 3 | Linux 기초 명령어 |
-| 4 | Terminator 설치 |
-| 5 | VS Code 설치 |
-| 6 | ROS2 설치 |
-| 7 | Arduino IDE 설치 |
-| 8 | 한국어 입력 설정 |
-| 9 | NVIDIA Driver 설치 |
-
-### 2. git clone (10번)
-
-- **`git clone`** 으로 복제하거나 (git clone 사용법은 **10번 강의**에서 설명합니다.)
-
-> [주의]
-> **시뮬레이션 과제는 하단의 repository로 이동하여 git clone하여 주시기 바랍니다.**
-> 본 repository는 오프라인 교육에서 사용합니다.
-- 저장소 상단의 초록색 **`Code`** 버튼을 누른 뒤 **Download ZIP** 으로 압축 파일을 받아 원하는 위치에 풉니다.
+## 빌드 및 실행
 
 ```bash
-git clone https://github.com/SKKUAutoLab/H-Mobility-Autonomous-Advanced-Course.git
-cd H-Mobility-Autonomous-Advanced-Course
-```
-
-### 3. 의존성 설치 — `install.sh` 실행 (10-1번)
-
-내려받은 폴더 안에서 설치 스크립트를 실행합니다. PyTorch·ultralytics·OpenCV 등 필요한 파이썬 패키지를 한 번에 설치합니다.
-
-```bash
-bash install.sh
-```
-
-> 스크립트 끝에서 **본인 그래픽카드 이름**(예: `NVIDIA GeForce RTX 4070`)이 출력되면 GPU 사용 준비가 된 것입니다.<br>
-> (`CPU only` 로 나오면 NVIDIA 드라이버 설치 상태를 확인하세요.)
-
-### 4. 워크스페이스 빌드 — `colcon build`
-
-```bash
-source /opt/ros/humble/setup.bash   # ROS2 환경 불러오기
+cd /home/user/ros2_ws
+source /opt/ros/humble/setup.bash
 colcon build --symlink-install
-```
-
-### 5. 환경 적용 — `source`
-
-빌드 결과(워크스페이스)를 현재 터미널에 적용합니다.
-
-```bash
 source install/setup.bash
-```
-
-여기까지 완료하면 실행 준비가 끝납니다. 예시:
-
-```bash
 ros2 launch launch_pkg main.launch.py
 ```
 
----
+주요 주행 파라미터는 launch 인자로 임시 조정할 수 있습니다.
 
-> ⚠️ 터미널을 새로 열 때마다 `source /opt/ros/humble/setup.bash` 와 `source install/setup.bash` 를 다시 실행해야 합니다.
+```bash
+ros2 launch launch_pkg main.launch.py \
+  s_curve_left_steering_gain:=0.70 \
+  s_curve_speed_cap:=170
+```
 
----
+실차 실행 전에는 조향 중심, 비상 정지, 센서 토픽과 직렬 통신을 먼저 점검하고 안전한 공간에서 테스트하세요.
 
-<a href="https://github.com/SKKUAutoLab/H-Mobility-Autonomous-Advanced-Course-Simulation" style="display: block; width: 100%;">
-  <img src="https://github.com/user-attachments/assets/934b84c8-667e-4228-be4a-d0c54dff827f" alt="H-Mobility-Autonomous-Advanced-Course-Simulation" style="display: block; width: 100%;">
-</a>
+## 출처
 
-<sub>본 저장소의 소스 코드는 <a href="LICENSE">GPL-3.0 License</a> 하에 공개됩니다. 교육·연구 목적으로 자유롭게 활용하실 수 있으며, 코드를 사용하거나 재배포하실 경우 성균관대학교 자동화연구실의 <i>H-모빌리티 클래스 자율주행 심화과정</i>을 출처로 밝혀 주시기 바랍니다.</sub>
+본 프로젝트는 [SKKUAutoLab H-Mobility Autonomous Advanced Course](https://github.com/SKKUAutoLab/H-Mobility-Autonomous-Advanced-Course)의 `2026` 브랜치를 기반으로 합니다. 원본 저작권과 [GPL-3.0 License](LICENSE)를 따릅니다.
