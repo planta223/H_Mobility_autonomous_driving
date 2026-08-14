@@ -12,8 +12,6 @@
 - Arduino: `/dev/ttyACM0`
 - YOLO 모델: `/home/user/ros2_ws/best_200.pt`
 
-`best_200.pt`는 실행에 필요하지만 저장소에는 포함하지 않았습니다. 모델을 위 경로에 별도로 배치하고 카메라·LiDAR·Arduino 장치 번호와 권한을 확인하세요.
-
 ## 빌드 및 실행
 
 ```bash
@@ -33,6 +31,20 @@ ros2 launch launch_pkg main.launch.py \
 ```
 
 실차 실행 전에는 조향 중심, 비상 정지, 센서 토픽과 직렬 통신을 먼저 점검하고 안전한 공간에서 테스트하세요.
+
+## 브랜치
+- checkpoint/perfect-fulltrack-20260813: 초기 안정 주행 버전
+- checkpoint/fast-perfect-fulltrack-20260813: 중기 고속 주행 버전
+- full-track-demo: 최종 주행 버전 (default)
+
+## 미션
+- 초기 신호등 RED->GREEN 전환시 출발
+- 직선 및 곡선 트랙 추종하며 2바퀴 2차로 주행.
+- 2바퀴 도착하면 1차로 장애물 감지 후 정지.
+
+## 결과
+- 2분 10초 완주
+- 마지막 커브에서 2회 점선 침범
 
 ## 출처
 
